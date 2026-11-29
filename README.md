@@ -13,6 +13,17 @@ Spotify Premium is necessary.
 cargo run
 ```
 
+### Nix
+
+```sh
+nix build            # or: nix run
+nix develop          # the pinned nightly, sqlx-cli and the native libraries
+```
+
+The flake builds with the toolchain from `rust-toolchain.toml`. To compile in a client identifier,
+override the package: `canora.override { spotifyClientId = "<your identifier>"; }`. The flake
+also exports `overlays.default`.
+
 ### Platforms
 
 Linux, macOS and Windows. `Cargo.toml` picks the audio backend per target.

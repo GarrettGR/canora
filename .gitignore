@@ -1,3 +1,5 @@
 /target
 # Holds the Spotify client identifier. The build compiles it in.
 .env
+# nix build output
+/result
