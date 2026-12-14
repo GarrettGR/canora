@@ -37,6 +37,9 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("check") => return tokio.handle().block_on(check()),
+        // `canora daemon` keeps the desktop's media controls with no window open.
+        #[cfg(target_os = "linux")]
+        Some("daemon") => return tokio.handle().block_on(daemon(tokio.handle().clone())),
         // `canora raw /search?q=x&type=track` reports what the Web API answers.
         Some("raw") => {
             let first = args.next().unwrap_or_else(|| "/me".to_owned());
@@ -99,6 +102,31 @@ fn main() -> anyhow::Result<()> {
             view! { Root(runtime = runtime.clone()) }
         })?;
 
+    Ok(())
+}
+
+/// Runs the player for the desktop, with no window.
+///
+/// The desktop's media controls (MPRIS) live as long as a process answers for them. This one
+/// follows soloist and answers, so the controls stay while the window is closed; asking the
+/// player to raise opens the window. A window opened beside it leaves MPRIS to this process.
+///
+/// Nothing here reaches Spotify until a request needs it: the Web API client reads its refresh
+/// token off the disk, and the controls themselves go to soloist.
+#[cfg(target_os = "linux")]
+async fn daemon(runtime: tokio::runtime::Handle) -> anyhow::Result<()> {
+    let credentials = crate::auth::open_cache().context("cannot open the cache")?;
+    let standby = crate::auth::standby(credentials);
+    let api = std::sync::Arc::new(crate::api::ApiClient::new(&standby.as_login()).await);
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let player = crate::player::spawn(api, &runtime, move |event| {
+        let _ = tx.send(event);
+    })
+    .context("cannot start the player")?;
+
+    tracing::info!("running without a window");
+    crate::desktop::daemon(player, rx).await;
     Ok(())
 }
 

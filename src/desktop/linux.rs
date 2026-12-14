@@ -6,11 +6,20 @@
 //! The engine reports what it does to one place, so this holds a copy of that and answers from it.
 //! Nothing here asks the engine a question: a D-Bus call that had to wait for the audio thread
 //! would stall the desktop's own shell.
+//!
+//! Two processes can answer for the player: the window, and `canora daemon`, which runs without
+//! one so the desktop keeps its controls while the window is closed. Exactly one of them may be
+//! the player the desktop sees. The daemon holds [`DAEMON_NAME`] for as long as it runs, and a
+//! window that finds that name taken leaves MPRIS to the daemon. The window holds
+//! [`WINDOW_NAME`], which is how the daemon knows whether a raise has a window to show already.
+//!
+//! The player is published only while a track is loaded. An idle player that is always there is
+//! one a shell picks over a browser that is actually playing.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mpris_server::zbus::fdo;
+use mpris_server::zbus::{Connection, fdo};
 use mpris_server::{
     LoopStatus, Metadata, PlaybackRate, PlaybackStatus, PlayerInterface, Property, RootInterface,
     Server, Signal, Time, TrackId, Volume,
@@ -19,6 +28,21 @@ use mpris_server::{
 use crate::models::Track;
 use crate::player::state::PlayStatus;
 use crate::player::{PlaybackEvent, PlayerHandle, RepeatMode};
+
+/// The name the daemon holds while it runs.
+pub const DAEMON_NAME: &str = "dev.canora.Daemon";
+
+/// The name a window holds while it is open. It is the application identifier as well.
+pub const WINDOW_NAME: &str = "dev.canora.Canora";
+
+/// Which process this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// The window.
+    Window,
+    /// `canora daemon`, with no window: it opens one when the desktop asks for it.
+    Daemon,
+}
 
 /// What the desktop is told about.
 #[derive(Debug, Clone, Default)]
@@ -73,9 +97,15 @@ impl Snapshot {
             }
             PlaybackEvent::Loading => Vec::new(),
             PlaybackEvent::Stopped => {
+                // soloist stops when it has nothing loaded or went away; either way there is no
+                // track left to show, and the player is withdrawn.
                 self.status = PlayStatus::Stopped;
                 self.position = Duration::ZERO;
-                vec![Property::PlaybackStatus(PlaybackStatus::Stopped)]
+                self.track = None;
+                vec![
+                    Property::PlaybackStatus(PlaybackStatus::Stopped),
+                    Property::Metadata(self.metadata()),
+                ]
             }
             PlaybackEvent::VolumeChanged { volume } => {
                 self.volume = *volume;
@@ -141,6 +171,12 @@ struct Media {
     snapshot: Arc<Mutex<Snapshot>>,
     /// Where an instruction goes.
     player: PlayerHandle,
+    /// Which process answers.
+    role: Role,
+    /// The session bus, to ask whether a window is open.
+    bus: Connection,
+    /// The runtime. zbus answers calls on an executor of its own, outside it.
+    runtime: tokio::runtime::Handle,
 }
 
 impl Media {
@@ -155,6 +191,15 @@ impl Media {
 
 impl RootInterface for Media {
     async fn raise(&self) -> fdo::Result<()> {
+        // On a task of its own: the bus question does not fit in the future MPRIS asks for.
+        if self.role == Role::Daemon {
+            let bus = self.bus.clone();
+            self.runtime.spawn(async move {
+                if !has_owner(&bus, WINDOW_NAME).await {
+                    open_window();
+                }
+            });
+        }
         Ok(())
     }
 
@@ -179,7 +224,8 @@ impl RootInterface for Media {
     }
 
     async fn can_raise(&self) -> fdo::Result<bool> {
-        Ok(false)
+        // A window cannot bring itself forward on Wayland. The daemon can open one.
+        Ok(self.role == Role::Daemon)
     }
 
     async fn has_track_list(&self) -> fdo::Result<bool> {
@@ -352,63 +398,166 @@ impl PlayerInterface for Media {
     }
 }
 
-/// Tells the desktop about the player, and takes what it asks for.
+/// Tells the desktop about the player, and takes what it asks for. This is the window's half.
 ///
 /// Reads the engine's events from `rx`. A desktop with no session bus is reported and the rest of
 /// the program carries on: MPRIS is a convenience, not a requirement.
 pub fn relay(
     runtime: &tokio::runtime::Handle,
     player: PlayerHandle,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<PlaybackEvent>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<PlaybackEvent>,
 ) {
+    runtime.spawn(serve(player, rx, Role::Window));
+}
+
+/// The daemon's half: the player, with no window behind it. Runs until the events stop.
+pub async fn daemon(
+    player: PlayerHandle,
+    rx: tokio::sync::mpsc::UnboundedReceiver<PlaybackEvent>,
+) {
+    serve(player, rx, Role::Daemon).await;
+}
+
+/// Publishes the player while a track is loaded, and answers for it.
+async fn serve(
+    player: PlayerHandle,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<PlaybackEvent>,
+    role: Role,
+) {
+    // Drain, so the sender never fills, and hold the bus (and with it this process's name) for
+    // as long as the events run.
+    async fn idle(rx: &mut tokio::sync::mpsc::UnboundedReceiver<PlaybackEvent>) {
+        while rx.recv().await.is_some() {}
+    }
+
+    let bus = match Connection::session().await {
+        Ok(bus) => bus,
+        Err(error) => {
+            tracing::info!(%error, "no session bus: the desktop will not show the player");
+            idle(&mut rx).await;
+            return;
+        }
+    };
+
+    let own = match role {
+        Role::Window => WINDOW_NAME,
+        Role::Daemon => DAEMON_NAME,
+    };
+    if let Err(error) = bus.request_name(own).await {
+        tracing::warn!(%error, name = own, "cannot hold this process's bus name");
+    }
+    if role == Role::Window && has_owner(&bus, DAEMON_NAME).await {
+        tracing::info!("canora daemon is running; it shows the player to the desktop");
+        idle(&mut rx).await;
+        return;
+    }
+
     let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+    let mut server: Option<Server<Media>> = None;
 
-    runtime.spawn({
-        let snapshot = snapshot.clone();
-        async move {
-            let media = Media {
-                snapshot: snapshot.clone(),
-                player,
-            };
-            let server = match Server::new("canora", media).await {
-                Ok(server) => server,
-                Err(error) => {
-                    tracing::info!(%error, "no MPRIS: the desktop will not show the player");
-                    // Drain, so the sender never fills.
-                    while rx.recv().await.is_some() {}
-                    return;
-                }
-            };
-            tracing::info!("MPRIS is up");
+    while let Some(event) = rx.recv().await {
+        let seeked = matches!(event, PlaybackEvent::Moved { .. });
+        let (changed, loaded) = match snapshot.lock() {
+            Ok(mut held) => (held.apply(&event), held.track.is_some()),
+            Err(_) => (Vec::new(), false),
+        };
 
-            while let Some(event) = rx.recv().await {
-                let seeked = matches!(event, PlaybackEvent::Moved { .. });
-                let changed = match snapshot.lock() {
-                    Ok(mut held) => held.apply(&event),
-                    Err(_) => Vec::new(),
+        match (&server, loaded) {
+            (None, true) => {
+                let media = Media {
+                    snapshot: snapshot.clone(),
+                    player: player.clone(),
+                    role,
+                    bus: bus.clone(),
+                    runtime: tokio::runtime::Handle::current(),
                 };
-
-                if !changed.is_empty()
-                    && let Err(error) = server.properties_changed(changed).await
-                {
-                    tracing::warn!(%error, "cannot tell the desktop what changed");
-                }
-
-                // A seek is a signal rather than a property: a desktop that only heard the new
-                // number could not tell a seek from the track running on.
-                if seeked {
-                    let at = snapshot
-                        .lock()
-                        .map(|held| held.position)
-                        .unwrap_or_default();
-                    let at = Time::from_micros(at.as_micros().min(i64::MAX as u128) as i64);
-                    if let Err(error) = server.emit(Signal::Seeked { position: at }).await {
-                        tracing::warn!(%error, "cannot tell the desktop about the seek");
+                // A new server reads every property afresh, so what just changed needs no
+                // announcement.
+                match Server::new("canora", media).await {
+                    Ok(published) => {
+                        tracing::info!("MPRIS is up");
+                        server = Some(published);
+                    }
+                    Err(error) => {
+                        tracing::info!(%error, "no MPRIS: the desktop will not show the player");
                     }
                 }
+                continue;
+            }
+            (Some(_), false) => {
+                tracing::info!("nothing is loaded; MPRIS is withdrawn");
+                server = None;
+                continue;
+            }
+            _ => {}
+        }
+        let Some(server) = &server else {
+            continue;
+        };
+
+        if !changed.is_empty()
+            && let Err(error) = server.properties_changed(changed).await
+        {
+            tracing::warn!(%error, "cannot tell the desktop what changed");
+        }
+
+        // A seek is a signal rather than a property: a desktop that only heard the new number
+        // could not tell a seek from the track running on.
+        if seeked {
+            let at = snapshot
+                .lock()
+                .map(|held| held.position)
+                .unwrap_or_default();
+            let at = Time::from_micros(at.as_micros().min(i64::MAX as u128) as i64);
+            if let Err(error) = server.emit(Signal::Seeked { position: at }).await {
+                tracing::warn!(%error, "cannot tell the desktop about the seek");
             }
         }
-    });
+    }
+}
+
+/// Whether some process holds `name` on the bus.
+async fn has_owner(bus: &Connection, name: &str) -> bool {
+    let Ok(name) = mpris_server::zbus::names::BusName::try_from(name) else {
+        return false;
+    };
+    match fdo::DBusProxy::new(bus).await {
+        Ok(proxy) => proxy.name_has_owner(name).await.unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// Opens a window: this same program, with no arguments.
+///
+/// Under systemd (`INVOCATION_ID` is set for every unit) the window becomes a transient unit of
+/// its own through `systemd-run`. A child of the daemon would live in the daemon's unit, and die
+/// whenever the daemon restarts; it would also inherit the environment the daemon started with,
+/// which at login can predate the compositor's `WAYLAND_DISPLAY`. A transient unit takes the
+/// manager's environment as it is now. Elsewhere the window is a plain child, waited for on a
+/// thread of its own so it leaves no zombie.
+fn open_window() {
+    let program = match std::env::current_exe() {
+        Ok(program) => program,
+        Err(error) => {
+            tracing::warn!(%error, "cannot find this program to open a window");
+            return;
+        }
+    };
+    let mut command = if std::env::var_os("INVOCATION_ID").is_some() {
+        let mut command = std::process::Command::new("systemd-run");
+        command
+            .args(["--user", "--collect", "--quiet", "--"])
+            .arg(&program);
+        command
+    } else {
+        std::process::Command::new(&program)
+    };
+    match command.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(error) => tracing::warn!(%error, "cannot open a window"),
+    }
 }
 
 #[cfg(test)]
@@ -488,6 +637,23 @@ mod tests {
             Some("https://i.scdn.co/image/cover"),
             "the desktop shows the cover"
         );
+    }
+
+    #[test]
+    fn a_stop_leaves_nothing_to_show() {
+        // The player is published while a track is loaded; a stop is how soloist says nothing
+        // is, and it is what withdraws the player from the desktop.
+        let mut snapshot = Snapshot::default();
+        snapshot.apply(&PlaybackEvent::TrackStarted {
+            track: Box::new(track()),
+            index: 0,
+            queue_len: 1,
+        });
+        assert!(snapshot.track.is_some());
+
+        snapshot.apply(&PlaybackEvent::Stopped);
+        assert!(snapshot.track.is_none());
+        assert_eq!(snapshot.metadata().title(), None);
     }
 
     #[test]

@@ -10,7 +10,7 @@
 mod linux;
 
 #[cfg(target_os = "linux")]
-pub use linux::relay;
+pub use linux::{daemon, relay};
 
 #[cfg(target_os = "macos")]
 mod macos;

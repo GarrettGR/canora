@@ -45,6 +45,19 @@ player bar follows soloist's events. soloist owns the queue: a track you put nex
 Spotify's own queue. The login asks for `user-read-playback-state` and
 `user-modify-playback-state` for this; a login saved before those were added is asked again.
 
+### Media controls with the window closed
+
+`canora daemon` runs with no window. It follows soloist and is the desktop's media player (MPRIS
+on Linux), so the shell's media controls and the keyboard's media keys keep working while the
+window is closed; asking the player to raise opens the window. A window started while the daemon
+runs leaves MPRIS to it, so the desktop sees one player. Either one publishes the player only while
+something is loaded. Under systemd the daemon opens the window as a transient unit of its own:
+
+```ini
+[Service]
+ExecStart=canora daemon
+```
+
 ### Platforms
 
 Linux and macOS, wherever soloist runs.
