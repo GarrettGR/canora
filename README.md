@@ -1,7 +1,8 @@
 # canora
 
-A small, fast Spotify client. It plays audio itself through librespot and reads the library
-through the Web API. The interface is built on [zgui](https://github.com/zortax/zgui). 
+A small, fast Spotify client. It reads the library through the Web API and hands playback to
+[soloist](https://developer.spotify.com/documentation/soloist), Spotify's headless Connect
+client, which decodes and plays the audio. The interface is built on [zgui](https://github.com/zortax/zgui). 
 Spotify Premium is necessary.
 
 <img width="1960" height="1314" alt="canora" src="https://github.com/user-attachments/assets/87b7c27b-dc8e-499c-ab31-61797e416489" />
@@ -24,15 +25,29 @@ The flake builds with the toolchain from `rust-toolchain.toml`. To compile in a 
 override the package: `canora.override { spotifyClientId = "<your identifier>"; }`. The flake
 also exports `overlays.default`.
 
+### Playback through soloist
+
+canora plays nothing itself. Spotify stopped serving audio to librespot for newer accounts, so
+the audio comes from a soloist daemon started with its WebSocket API on:
+
+```sh
+soloist -n <device name> -k <api key> --ws 127.0.0.1:5770
+```
+
+canora finds the socket the way `soloist ctl` does, from the `ws.addr` and `ws.port` files in
+soloist's data directory (`$XDG_STATE_HOME/soloist` under systemd, else
+`$XDG_DATA_HOME/soloist`). `CANORA_SOLOIST_WS=127.0.0.1:5770` overrides that.
+
+soloist's own `play` takes one URI and no offset, so starting a list at a row goes through the
+Web API's Connect endpoint (`PUT /me/player/play`), aimed at soloist's device by name. Everything
+after that (pause, seek, skip, volume, shuffle, repeat, the queue) goes over the socket, and the
+player bar follows soloist's events. soloist owns the queue: a track you put next joins
+Spotify's own queue. The login asks for `user-read-playback-state` and
+`user-modify-playback-state` for this; a login saved before those were added is asked again.
+
 ### Platforms
 
-Linux, macOS and Windows. `Cargo.toml` picks the audio backend per target.
-
-* **Linux** plays through PulseAudio, which is what PipeWire answers to. The build needs the
-  PulseAudio headers: `libpulse-dev` on Debian and Ubuntu, `libpulse-devel` on Fedora, `libpulse`
-  on Arch.
-* **macOS** and **Windows** play through rodio, which reaches CoreAudio and WASAPI. Both ship with
-  the system.
+Linux and macOS, wherever soloist runs.
 
 Canora tells the shell what is playing on Linux (MPRIS) and macOS (Now Playing) on macOS.
 
@@ -62,8 +77,8 @@ redirect address, which is what librespot listens on:
 http://127.0.0.1:5588/login
 ```
 
-Without an identifier the program still plays audio, and the Web API answers `429` to almost
-every request: the identifier librespot falls back to is shared by every librespot program in the
+Without an identifier the Web API answers `429` to almost every request: the identifier
+librespot falls back to is shared by every librespot program in the
 world and its quota is spent.
 
 ### Assets
@@ -120,7 +135,7 @@ Every one reports through `tracing`, so `RUST_LOG` decides how much comes out.
 
 ```sh
 canora check            # sign in, then read the account, the playlists and the search
-canora play             # play the top of the saved tracks and report what the engine does
+canora play             # start Liked Songs on soloist, then seek, skip and pause, and report
 canora raw /me          # print what the Web API answers for one path
 canora station <track>  # print what the session's radio endpoints answer
 canora rootlist         # print the playlist tree, folders and all

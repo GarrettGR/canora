@@ -93,6 +93,11 @@ pub const SCOPES: &[&str] = &[
     "user-library-modify",
     "user-top-read",
     "user-follow-read",
+    // Playback goes through soloist, which is a Connect device. Starting a list at a given track
+    // is the Web API's job (soloist's own `play` takes one URI and no offset), and reading which
+    // device is soloist needs the read half.
+    "user-read-playback-state",
+    "user-modify-playback-state",
 ];
 
 /// What stopped a login.
@@ -194,6 +199,10 @@ struct StoredRefresh {
     client_id: String,
     /// The token that mints new access tokens.
     refresh_token: String,
+    /// What the login granted. A token from before a scope was added lacks it, and is refused so
+    /// the browser asks again. Files written before this field existed read as granting nothing.
+    #[serde(default)]
+    scopes: Vec<String>,
 }
 
 /// A login built from what is on disk, before anything reaches the network.
@@ -484,7 +493,18 @@ fn load_refresh(client_id: &ClientId) -> Option<String> {
     let path = refresh_path().ok()?;
     let text = std::fs::read_to_string(path).ok()?;
     let stored: StoredRefresh = serde_json::from_str(&text).ok()?;
-    (stored.client_id == client_id.as_str()).then_some(stored.refresh_token)
+    if stored.client_id != client_id.as_str() {
+        return None;
+    }
+    let missing: Vec<_> = SCOPES
+        .iter()
+        .filter(|scope| !stored.scopes.iter().any(|it| it == *scope))
+        .collect();
+    if !missing.is_empty() {
+        tracing::info!(?missing, "the saved login lacks permissions; asking the browser again");
+        return None;
+    }
+    Some(stored.refresh_token)
 }
 
 /// Writes the refresh token to disk.
@@ -492,6 +512,7 @@ pub fn save_refresh(client_id: &ClientId, refresh_token: &str) {
     let stored = StoredRefresh {
         client_id: client_id.as_str(),
         refresh_token: refresh_token.to_owned(),
+        scopes: SCOPES.iter().map(|it| (*it).to_owned()).collect(),
     };
     let result = refresh_path().and_then(|path| {
         let text = serde_json::to_string(&stored).unwrap_or_default();

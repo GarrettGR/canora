@@ -378,3 +378,18 @@ impl FullAlbum {
         Some((album, tracks))
     }
 }
+
+/// The account's Connect devices.
+#[derive(Debug, Deserialize)]
+pub struct Devices {
+    #[serde(default)]
+    pub devices: Vec<Device>,
+}
+
+/// One Connect device. A restricted device carries no identifier.
+#[derive(Debug, Deserialize)]
+pub struct Device {
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: String,
+}

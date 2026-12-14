@@ -120,28 +120,26 @@ async fn raw(method: &str, path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Plays saved tracks and reports what the engine does.
+/// Plays saved tracks on soloist and reports what comes back.
 ///
-/// This tests the audio pipeline: it loads a track, plays it, seeks, changes the volume, and
-/// moves to the next track.
+/// This tests the whole path: the Web API starts Liked Songs at the third saved track on soloist's
+/// device, and the socket carries seek, volume, next and pause.
 async fn play(runtime: tokio::runtime::Handle) -> anyhow::Result<()> {
     use crate::player::{PlayContext, PlayerCommand};
 
     let cache = crate::auth::open_cache().context("cannot open the cache")?;
-    let login = crate::auth::connect(cache.clone(), |_| {})
+    let login = crate::auth::connect(cache, |_| {})
         .await
         .context("cannot connect")?;
-    let api = crate::api::ApiClient::new(&login).await;
+    let api = std::sync::Arc::new(crate::api::ApiClient::new(&login).await);
 
     let saved = api.saved_tracks(0).await.context("cannot read saved tracks")?;
-    let tracks: Vec<_> = saved.items.into_iter().take(3).collect();
-    anyhow::ensure!(!tracks.is_empty(), "there are no saved tracks to play");
-    for track in &tracks {
-        tracing::info!(name = %track.name, by = %track.artist_line(), "queued");
-    }
+    let tracks: Vec<_> = saved.items.into_iter().take(5).collect();
+    anyhow::ensure!(tracks.len() > 2, "there are too few saved tracks to play");
+    tracing::info!(name = %tracks[2].name, by = %tracks[2].artist_line(), "starting at");
 
-    let player = crate::player::spawn(login.session.clone(), cache, &runtime, |event| {
-        // A position report arrives twice a second. Say it short, and the rest in full.
+    let player = crate::player::spawn(api, &runtime, |event| {
+        // A position report arrives often. Say it short, and the rest in full.
         match event {
             crate::player::PlaybackEvent::Moved { position } => {
                 tracing::info!(seconds = position.as_secs_f64(), "position");
@@ -150,14 +148,16 @@ async fn play(runtime: tokio::runtime::Handle) -> anyhow::Result<()> {
                 tracing::info!(index, name = %track.name, by = %track.artist_line(), "track");
             }
             crate::player::PlaybackEvent::QueueChanged { upcoming } => {
-                tracing::info!(to_come = upcoming.len(), "queue");
+                tracing::info!(to_come = upcoming.len(), next = ?upcoming.first().map(|it| &it.name), "queue");
             }
             other => tracing::info!(event = ?other),
         }
     })
     .context("cannot start the player")?;
 
-    player.play_tracks(tracks, 0, PlayContext::Liked);
+    // The socket has to say what soloist's device is called before a list can start on it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    player.play_tracks(tracks, 2, PlayContext::Liked);
     tokio::time::sleep(Duration::from_secs(6)).await;
 
     tracing::info!("seek to 60s");

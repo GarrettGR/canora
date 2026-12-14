@@ -132,8 +132,7 @@ impl Snapshot {
                 false
             }
             // The panel shows none of these.
-            PlaybackEvent::Unavailable { .. }
-            | PlaybackEvent::VolumeChanged { .. }
+            PlaybackEvent::VolumeChanged { .. }
             | PlaybackEvent::ShuffleChanged(_)
             | PlaybackEvent::RepeatChanged(_)
             | PlaybackEvent::QueueChanged { .. }

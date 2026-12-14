@@ -126,7 +126,9 @@ pub fn Header(
                     text(class = "hdr__now") {{
                         move || playback
                             .playing
-                            .with(|p| p.as_ref().map(|it| {
+                            // A track soloist's queue or autoplay brought in has no place in the
+                            // list, and says so with a length of zero.
+                            .with(|p| p.as_ref().filter(|it| it.queue_len > 0).map(|it| {
                                 format!("{} of {}", it.index + 1, it.queue_len)
                             }))
                             .unwrap_or_default()

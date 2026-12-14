@@ -160,9 +160,6 @@ impl PlaybackStore {
                 self.status.set(PlayStatus::Stopped);
                 self.anchor.set((Duration::ZERO, Instant::now()));
             }
-            PlaybackEvent::Unavailable { track_id } => {
-                tracing::warn!(%track_id, "the track cannot be played");
-            }
             PlaybackEvent::VolumeChanged { volume } => self.volume.set(volume),
             PlaybackEvent::ShuffleChanged(on) => self.shuffle.set(on),
             PlaybackEvent::RepeatChanged(repeat) => self.repeat.set(repeat),

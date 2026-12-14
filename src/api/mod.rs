@@ -515,6 +515,36 @@ impl ApiClient {
         Ok(())
     }
 
+    // -- playback ----------------------------------------------------------------------------
+
+    /// Starts playback on the Connect device called `device_name`.
+    ///
+    /// `body` is the Web API's play request: a `context_uri` with an `offset`, or a list of
+    /// `uris`. soloist's own socket can only play one URI from its start, which cannot say "this
+    /// playlist, from this track"; this endpoint can. The device is looked up by name every time,
+    /// because Spotify gives a device a new identifier when it signs in again.
+    pub async fn play_on(
+        &self,
+        device_name: &str,
+        body: &serde_json::Value,
+    ) -> Result<(), ApiError> {
+        let devices: crate::api::wire::Devices = self
+            .http
+            .request(Method::Get, "/me/player/devices", &[], NO_BODY)
+            .await?;
+        let Some(id) = devices
+            .devices
+            .into_iter()
+            .find(|it| it.name == device_name)
+            .and_then(|it| it.id)
+        else {
+            return Err(ApiError::NotFound);
+        };
+        self.http
+            .call(Method::Put, "/me/player/play", &[("device_id", id)], Some(body))
+            .await
+    }
+
     // -- browse ------------------------------------------------------------------------------
 
     /// What matches `query`.

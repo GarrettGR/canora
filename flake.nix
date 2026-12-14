@@ -53,7 +53,7 @@
 
       devShells = forAllSystems (pkgs: {
         default = (craneLibFor pkgs).devShell {
-          inputsFrom = [ self.packages.${pkgs.system}.canora ];
+          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.canora ];
           packages = [ pkgs.sqlx-cli ];
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (
             with pkgs;

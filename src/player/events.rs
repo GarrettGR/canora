@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use crate::models::{Track, TrackId};
+use crate::models::Track;
 use crate::player::queue::RepeatMode;
 
 /// Something the player did.
@@ -39,11 +39,6 @@ pub enum PlaybackEvent {
     Loading,
     /// Nothing is playing.
     Stopped,
-    /// A track cannot be played, so it was passed over.
-    Unavailable {
-        /// Which track.
-        track_id: TrackId,
-    },
     /// The volume changed, from zero to one.
     VolumeChanged {
         /// How loud it is.

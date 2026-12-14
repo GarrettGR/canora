@@ -79,16 +79,12 @@ impl Services {
         Ok(me)
     }
 
-    /// Puts a fresh session in the place of one that died, and hands it to the player.
+    /// Puts a fresh session in the place of one that died.
     ///
     /// All the code that reads the session reads it through the cell, so the Web API and the
-    /// playlists Spotify makes need no more work. librespot keeps a private copy of the session in
-    /// the audio pipeline, so the player gets the new session in a command.
+    /// playlists Spotify makes need no more work. Audio does not go through the session at all.
     pub async fn reconnect(&self) -> Result<(), StartError> {
-        let Some(session) = crate::auth::relink(&self.standby).await? else {
-            return Ok(());
-        };
-        self.player.session_replaced(session);
+        crate::auth::relink(&self.standby).await?;
         Ok(())
     }
 
@@ -114,7 +110,7 @@ pub async fn start(
     events: tokio::sync::mpsc::UnboundedSender<crate::player::PlaybackEvent>,
 ) -> Result<Services, StartError> {
     let credentials = crate::auth::open_cache()?;
-    let standby = Arc::new(crate::auth::standby(credentials.clone()));
+    let standby = Arc::new(crate::auth::standby(credentials));
 
     if !standby.client_id.reaches_web_api() {
         tracing::warn!(
@@ -131,7 +127,7 @@ pub async fn start(
     let (desktop_tx, desktop_rx) = tokio::sync::mpsc::unbounded_channel();
     // The watchdog reports an outage on the same channel, so it keeps a sender of its own.
     let outages = events.clone();
-    let player = crate::player::spawn(standby.session.clone(), credentials, &runtime, move |event| {
+    let player = crate::player::spawn(api.clone(), &runtime, move |event| {
         // A closed channel means the window is gone. The engine stops with it.
         let _ = desktop_tx.send(event.clone());
         let _ = events.send(event);

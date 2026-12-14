@@ -77,7 +77,6 @@ impl Snapshot {
                 self.position = Duration::ZERO;
                 vec![Property::PlaybackStatus(PlaybackStatus::Stopped)]
             }
-            PlaybackEvent::Unavailable { .. } => Vec::new(),
             PlaybackEvent::VolumeChanged { volume } => {
                 self.volume = *volume;
                 vec![Property::Volume(*volume)]

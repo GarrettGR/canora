@@ -9,7 +9,6 @@
   openssl,
   fontconfig,
   freetype,
-  libpulseaudio,
   libxkbcommon,
   dbus,
   wayland,
@@ -20,7 +19,7 @@
   libxi,
   libxrandr,
   # Spotify client identifier compiled into the binary (see build.rs). Empty
-  # means none: playback works, but the Web API refuses most requests.
+  # means none, and the Web API refuses most requests.
   spotifyClientId ? "",
 }:
 
@@ -63,7 +62,6 @@ let
       openssl
       fontconfig
       freetype
-      libpulseaudio
       libxkbcommon
       dbus
     ];
